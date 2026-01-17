@@ -2,8 +2,8 @@ package main
 
 import (
 	"fmt"
-	"log"
 	"my-raft/cluster"
+	"my-raft/raft"
 	"os"
 	"os/signal"
 	"strings"
@@ -14,13 +14,8 @@ import (
 )
 
 func main() {
-	// Redirect stdout/stderr to file to avoid corrupting TUI
-	logFile, err := os.OpenFile("/tmp/raft-tui.log", os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
-	if err == nil {
-		log.SetOutput(logFile)
-		defer logFile.Close()
-		defer os.Remove("/tmp/raft-tui.log")
-	}
+	// Set silent mode for TUI
+	raft.SetLogMode("silent")
 
 	app := tview.NewApplication()
 	manager := cluster.NewManager(3)
@@ -71,18 +66,83 @@ func main() {
 		AddItem(right, 0, 2, false)
 
 	// ---- Actions handlers ----
-	actions.AddItem("Submit command", "", '1', nil)
-	actions.AddItem("Add node", "", '2', nil)
-	actions.AddItem("Remove node", "", '3', nil)
-	actions.AddItem("Down node", "", '4', nil)
-	actions.AddItem("Restart cluster", "", '5', nil)
+	actions.AddItem("Submit command", "", '1', func() {
+		// Create input form
+		form := tview.NewForm()
+		form.AddInputField("Command:", "", 50, nil, nil)
+		form.AddButton("Submit", func() {
+			input := form.GetFormItem(0).(*tview.InputField)
+			command := input.GetText()
+			if command != "" {
+				go manager.Submit(command)
+			}
+			app.SetRoot(root, true).SetFocus(actions)
+		})
+		form.AddButton("Cancel", func() {
+			app.SetRoot(root, true).SetFocus(actions)
+		})
+		form.SetBorder(true).SetTitle("Submit Command")
+		app.SetRoot(form, true)
+	})
+	actions.AddItem("Add node", "", '2', func() {
+		go manager.AddNode()
+	})
+	actions.AddItem("Remove node", "", '3', func() {
+		// Create input form
+		form := tview.NewForm()
+		form.AddInputField("Node ID:", "", 20, nil, nil)
+		form.AddButton("Submit", func() {
+			input := form.GetFormItem(0).(*tview.InputField)
+			text := input.GetText()
+			if text != "" {
+				var nodeID int
+				if _, err := fmt.Sscanf(text, "%d", &nodeID); err == nil {
+					go manager.RemoveNode(nodeID)
+				}
+			}
+			app.SetRoot(root, true).SetFocus(actions)
+		})
+		form.AddButton("Cancel", func() {
+			app.SetRoot(root, true).SetFocus(actions)
+		})
+		form.SetBorder(true).SetTitle("Remove Node")
+		app.SetRoot(form, true)
+	})
+	actions.AddItem("Down node", "", '4', func() {
+		// Create input form
+		form := tview.NewForm()
+		form.AddInputField("Node ID:", "", 20, nil, nil)
+		form.AddInputField("Duration (ms):", "", 20, nil, nil)
+		form.AddButton("Submit", func() {
+			nodeIDInput := form.GetFormItem(0).(*tview.InputField)
+			durationInput := form.GetFormItem(1).(*tview.InputField)
+			nodeIDStr := nodeIDInput.GetText()
+			durationStr := durationInput.GetText()
+			if nodeIDStr != "" && durationStr != "" {
+				var nodeID, duration int
+				if _, err := fmt.Sscanf(nodeIDStr, "%d", &nodeID); err == nil {
+					if _, err := fmt.Sscanf(durationStr, "%d", &duration); err == nil {
+						go manager.DownNode(nodeID, duration)
+					}
+				}
+			}
+			app.SetRoot(root, true).SetFocus(actions)
+		})
+		form.AddButton("Cancel", func() {
+			app.SetRoot(root, true).SetFocus(actions)
+		})
+		form.SetBorder(true).SetTitle("Down Node")
+		app.SetRoot(form, true)
+	})
+	actions.AddItem("Restart cluster", "", '5', func() {
+		go manager.Restart()
+	})
 	actions.AddItem("Quit", "", 'q', func() {
 		app.Stop()
 	})
 
 	// ---- Update loop ----
 	go func() {
-		time.Sleep(10000 * time.Millisecond) // Wait for initial render
 		ticker := time.NewTicker(200 * time.Millisecond)
 		defer ticker.Stop()
 

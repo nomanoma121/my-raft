@@ -11,6 +11,12 @@ import (
 
 const isDebug = false
 
+var logMode = "normal"
+
+func SetLogMode(mode string) {
+	logMode = mode
+}
+
 type CommitEntry struct {
 	Command any
 	Index   int
@@ -261,6 +267,9 @@ const (
 )
 
 func (cm *ConsensusModule) slog(level LogLevel, format string, args ...any) {
+	if logMode == "silent" {
+		return
+	}
 	if !isDebug && level == Debug {
 		return
 	}
