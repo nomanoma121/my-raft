@@ -154,10 +154,10 @@ func (rpp *RPCProxy) RequestVote(args RequestVoteArgs, reply *RequestVoteReply) 
 	if len(os.Getenv("RAFT_UNRELIABLE_RPC")) > 0 {
 		dice := rand.Intn(10)
 		if dice == 9 {
-			rpp.cm.dlog("RPCProxy: dropping RequestVote RPC")
+			rpp.cm.slog(Info, "RPCProxy: dropping RequestVote RPC")
 			return fmt.Errorf("RPC failed")
 		} else if dice == 8 {
-			rpp.cm.dlog("RPCProxy: delaying RequestVote RPC")
+			rpp.cm.slog(Debug, "RPCProxy: delaying RequestVote RPC")
 			time.Sleep(75 * time.Millisecond)
 		}
 	} else {
@@ -170,10 +170,10 @@ func (rpp *RPCProxy) AppendEntries(args AppendEntriesArgs, reply *AppendEntriesR
 	if len(os.Getenv("RAFT_UNRELIABLE_RPC")) > 0 {
 		dice := rand.Intn(10)
 		if dice == 9 {
-			rpp.cm.dlog("RPCProxy: dropping AppendEntries RPC")
+			rpp.cm.slog(Info, "RPCProxy: dropping AppendEntries RPC")
 			return fmt.Errorf("RPC failed")
 		} else if dice == 8 {
-			rpp.cm.dlog("RPCProxy: delaying AppendEntries RPC")
+			rpp.cm.slog(Debug, "RPCProxy: delaying AppendEntries RPC")
 			time.Sleep(75 * time.Millisecond)
 		}
 	} else {

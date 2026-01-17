@@ -9,7 +9,7 @@ import (
 	"time"
 )
 
-const Debug = false
+const isDebug = false
 
 type CommitEntry struct {
 	Command any
@@ -185,7 +185,7 @@ func (cm *ConsensusModule) RequestVote(args RequestVoteArgs, reply *RequestVoteR
 		reply.VoteGranted = false
 	}
 	reply.Term = cm.currentTerm
-	cm.dlog("... RequestVote reply: %+v", reply)
+	cm.slog(Debug, "... RequestVote reply: %+v", reply)
 	return nil
 }
 
@@ -196,10 +196,10 @@ func (cm *ConsensusModule) AppendEntries(args AppendEntriesArgs, reply *AppendEn
 	if cm.state == Dead {
 		return nil
 	}
-	cm.dlog("AppendEntries: %+v", args)
+	cm.slog(Debug, "AppendEntries: %+v", args)
 
 	if args.Term > cm.currentTerm {
-		cm.dlog("... term out of date in AppendEntries")
+		cm.slog(Debug, "... term out of date in AppendEntries")
 		cm.becomeFollower(args.Term)
 	}
 
@@ -230,28 +230,35 @@ func (cm *ConsensusModule) AppendEntries(args AppendEntriesArgs, reply *AppendEn
 			}
 
 			if newEntriesIndex < len(args.Entries) {
-				cm.dlog("... inserting entries %v from index %d", args.Entries[newEntriesIndex:], logInsertIndex)
+				cm.slog(Debug, "... inserting entries %v from index %d", args.Entries[newEntriesIndex:], logInsertIndex)
 				cm.log = append(cm.log[:logInsertIndex], args.Entries[newEntriesIndex:]...)
-				cm.dlog("... log is now: %v", cm.log)
+				cm.slog(Debug, "... log is now: %v", cm.log)
 			}
 
 			// Set commit index.
 			if args.LeaderCommit > cm.commitIndex {
 				// Leaderに合わせるが、自分が持っているログまで
 				cm.commitIndex = min(args.LeaderCommit, len(cm.log)-1)
-				cm.dlog("... setting commitIndex=%d", cm.commitIndex)
+				cm.slog(Info, "... setting commitIndex=%d", cm.commitIndex)
 				cm.newCommitReadyChan <- struct{}{}
 			}
 		}
 	}
 
 	reply.Term = cm.currentTerm
-	cm.dlog("AppendEntries reply: %+v", *reply)
+	cm.slog(Debug, "AppendEntries reply: %+v", *reply)
 	return nil
 }
 
-func (cm *ConsensusModule) dlog(format string, args ...any) {
-	if !Debug {
+type LogLevel int
+
+const (
+	Debug LogLevel = iota
+	Info
+)
+
+func (cm *ConsensusModule) slog(level LogLevel, format string, args ...any) {
+	if !isDebug && level == Debug {
 		return
 	}
 	format = fmt.Sprintf("[%d] ", cm.id) + format
@@ -263,7 +270,7 @@ func (cm *ConsensusModule) runElectionTimer() {
 	cm.mu.Lock()
 	termStarted := cm.currentTerm
 	cm.mu.Unlock()
-	cm.dlog("election timer started for term %d", termStarted)
+	cm.slog(Debug, "election timer started for term %d", termStarted)
 
 	ticker := time.NewTicker(10 * time.Millisecond)
 	defer ticker.Stop()
@@ -273,13 +280,13 @@ func (cm *ConsensusModule) runElectionTimer() {
 
 		cm.mu.Lock()
 		if cm.state != Candidate && cm.state != Follower {
-			cm.dlog("in election timer state=%s, bailing out", cm.state)
+			cm.slog(Debug, "in election timer state=%s, bailing out", cm.state)
 			cm.mu.Unlock()
 			return
 		}
 
 		if termStarted != cm.currentTerm {
-			cm.dlog("term changed from %d to %d, bailing out", termStarted, cm.currentTerm)
+			cm.slog(Debug, "term changed from %d to %d, bailing out", termStarted, cm.currentTerm)
 			cm.mu.Unlock()
 			return
 		}
@@ -307,7 +314,7 @@ func (cm *ConsensusModule) startElection() {
 	savedCurrentTerm := cm.currentTerm // for文の途中で値が変わらないようにスナップショットとして保存
 	cm.electionResetEvent = time.Now()
 	cm.votedFor = cm.id
-	cm.dlog("becomes Candidate for term %d", cm.currentTerm)
+	cm.slog(Info, "becomes Candidate for term %d", cm.currentTerm)
 
 	votesReceived := 1
 
@@ -324,27 +331,27 @@ func (cm *ConsensusModule) startElection() {
 				LastLogTerm:  savedLastLogTerm,
 			}
 
-			cm.dlog("sending RequestVote to %d: %+v", peerId, args)
+			cm.slog(Debug, "sending RequestVote to %d: %+v", peerId, args)
 			var reply RequestVoteReply
 			if err := cm.server.Call(peerId, "ConsensusModule.RequestVote", args, &reply); err == nil {
 				cm.mu.Lock()
 				defer cm.mu.Unlock()
-				cm.dlog("error calling RequestVote RPC to %d: %v", peerId, err)
+				cm.slog(Debug, "error calling RequestVote RPC to %d: %v", peerId, err)
 
 				if cm.state != Candidate {
-					cm.dlog("not Candidate anymore, bailing out")
+					cm.slog(Debug, "not Candidate anymore, bailing out")
 					return
 				}
 
 				if reply.Term > savedCurrentTerm {
-					cm.dlog("term out of date in RequestVote reply from %d: got %d, have %d", peerId, reply.Term, savedCurrentTerm)
+					cm.slog(Debug, "term out of date in RequestVote reply from %d: got %d, have %d", peerId, reply.Term, savedCurrentTerm)
 					cm.becomeFollower(reply.Term)
 					return
 				} else if reply.Term == savedCurrentTerm {
 					if reply.VoteGranted {
 						votesReceived += 1
 						if cm.state == Candidate && votesReceived > len(cm.peerIds)/2 {
-							cm.dlog("wins election for term %d with %d votes", savedCurrentTerm, votesReceived)
+							cm.slog(Info, "wins election for term %d with %d votes", savedCurrentTerm, votesReceived)
 							cm.startLeader()
 							return
 						}
@@ -400,7 +407,7 @@ func (cm *ConsensusModule) leaderSendHeartbeats() {
 			if err := cm.server.Call(peerId, "ConsensusModule.AppendEntries", args, &reply); err == nil {
 				cm.mu.Lock()
 				defer cm.mu.Unlock()
-				cm.dlog("Call AppendEntries to %d got reply %+v", peerId, reply)
+				cm.slog(Debug, "Call AppendEntries to %d got reply %+v", peerId, reply)
 
 				if reply.Term > cm.currentTerm {
 					cm.becomeFollower(reply.Term)
@@ -444,7 +451,7 @@ func (cm *ConsensusModule) becomeFollower(term int) {
 	cm.state = Follower
 	cm.currentTerm = term
 	cm.votedFor = -1
-	cm.dlog("becomes Follower for term %d", cm.currentTerm)
+	cm.slog(Info, "becomes Follower for term %d", cm.currentTerm)
 	cm.electionResetEvent = time.Now()
 
 	go cm.runElectionTimer()
@@ -452,6 +459,7 @@ func (cm *ConsensusModule) becomeFollower(term int) {
 
 func (cm *ConsensusModule) startLeader() {
 	cm.state = Leader
+	cm.slog(Info, "becomes Leader for term %d", cm.currentTerm)
 
 	// 初期化処理
 	for _, peerId := range cm.peerIds {
