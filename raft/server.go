@@ -25,6 +25,7 @@ type Server struct {
 
 	commitChan  chan<- CommitEntry
 	peerClients map[int]*rpc.Client
+	peerAddrs   map[int]net.Addr
 
 	ready <-chan any
 	quit  chan any
@@ -39,7 +40,7 @@ func NewServer(serverId int, peerIds []int, ready <-chan any, commitChan chan<- 
 	s.quit = make(chan any)
 	s.commitChan = commitChan
 	s.peerClients = make(map[int]*rpc.Client)
-
+	s.peerAddrs = make(map[int]net.Addr)
 	return s
 }
 
@@ -82,8 +83,13 @@ func (s *Server) Serve() {
 	}()
 }
 
-func (s *Server) Submit(cmd any) bool {
-	return s.cm.Submit(cmd)
+func (s *Server) Submit(cmd any) (bool, net.Addr) {
+	ok, leaderId := s.cm.Submit(cmd)
+	if ok {
+		return true, nil
+	}
+
+	return false, s.peerAddrs[leaderId]
 }
 
 func (s *Server) DisconnectAll() {
@@ -93,6 +99,7 @@ func (s *Server) DisconnectAll() {
 		if s.peerClients[id] != nil {
 			s.peerClients[id].Close()
 			s.peerClients[id] = nil
+			s.peerAddrs[id] = nil
 		}
 	}
 }
@@ -119,6 +126,7 @@ func (s *Server) ConnectToPeer(peerId int, addr net.Addr) error {
 			return err
 		}
 		s.peerClients[peerId] = client
+		s.peerAddrs[peerId] = addr
 	}
 	return nil
 }

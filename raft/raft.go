@@ -70,6 +70,8 @@ type ConsensusModule struct {
 
 	nextIndex  map[int]int
 	matchIndex map[int]int
+
+	leaderId int
 }
 
 /*
@@ -116,6 +118,7 @@ func NewConsensusModule(id int, peerIds []int, server *Server, ready <-chan any,
 		votedFor:           -1,
 		commitIndex:        -1,
 		lastApplied:        -1,
+		leaderId:           -1,
 		nextIndex:          make(map[int]int),
 		matchIndex:         make(map[int]int),
 	}
@@ -141,15 +144,15 @@ func (cm *ConsensusModule) Report() (id int, term int, isLeader bool) {
 	return cm.id, cm.currentTerm, cm.state == Leader
 }
 
-func (cm *ConsensusModule) Submit(command any) bool {
+func (cm *ConsensusModule) Submit(command any) (bool, int) {
 	cm.mu.Lock()
 	defer cm.mu.Unlock()
 
 	if cm.state == Leader {
 		cm.log = append(cm.log, LogEntry{Command: command, Term: cm.currentTerm})
-		return true
+		return true, -1
 	}
-	return false
+	return false, cm.leaderId
 }
 
 func (cm *ConsensusModule) Stop() {
@@ -208,12 +211,12 @@ func (cm *ConsensusModule) AppendEntries(args AppendEntriesArgs, reply *AppendEn
 		if cm.state != Follower {
 			cm.becomeFollower(args.Term)
 		}
+		cm.leaderId = args.LeaderId
 		cm.electionResetEvent = time.Now()
 
 		if args.PrevLogIndex == -1 ||
 			(args.PrevLogIndex < len(cm.log) && args.PrevLogTerm == cm.log[args.PrevLogIndex].Term) {
 			reply.Success = true
-
 
 			logInsertIndex := args.PrevLogIndex + 1
 			newEntriesIndex := 0
@@ -451,6 +454,7 @@ func (cm *ConsensusModule) becomeFollower(term int) {
 	cm.state = Follower
 	cm.currentTerm = term
 	cm.votedFor = -1
+	cm.leaderId = -1
 	cm.slog(Info, "becomes Follower for term %d", cm.currentTerm)
 	cm.electionResetEvent = time.Now()
 
@@ -459,6 +463,7 @@ func (cm *ConsensusModule) becomeFollower(term int) {
 
 func (cm *ConsensusModule) startLeader() {
 	cm.state = Leader
+	cm.leaderId = cm.id
 	cm.slog(Info, "becomes Leader for term %d", cm.currentTerm)
 
 	// 初期化処理
