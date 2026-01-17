@@ -9,6 +9,8 @@ import (
 	"time"
 )
 
+const Debug = false
+
 type CommitEntry struct {
 	Command any
 	Index   int
@@ -249,6 +251,9 @@ func (cm *ConsensusModule) AppendEntries(args AppendEntriesArgs, reply *AppendEn
 }
 
 func (cm *ConsensusModule) dlog(format string, args ...any) {
+	if !Debug {
+		return
+	}
 	format = fmt.Sprintf("[%d] ", cm.id) + format
 	log.Printf(format, args...)
 }
@@ -392,10 +397,10 @@ func (cm *ConsensusModule) leaderSendHeartbeats() {
 			}
 			cm.mu.Unlock()
 			var reply AppendEntriesReply
-			if err := cm.server.Call(peerId, "ConsensusModule.AppendEntries", args, &reply); err != nil {
+			if err := cm.server.Call(peerId, "ConsensusModule.AppendEntries", args, &reply); err == nil {
 				cm.mu.Lock()
 				defer cm.mu.Unlock()
-				cm.dlog("error calling AppendEntries RPC to %d: %v", peerId, err)
+				cm.dlog("Call AppendEntries to %d got reply %+v", peerId, reply)
 
 				if reply.Term > cm.currentTerm {
 					cm.becomeFollower(reply.Term)
