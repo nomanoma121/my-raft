@@ -102,12 +102,11 @@ type AppendEntriesReply struct {
 	Success bool
 }
 
-func NewConsensusModule(id int, peerIds []int, server *Server, storage Storage, ready <-chan any, commitChan chan<- CommitEntry) *ConsensusModule {
+func NewConsensusModule(id int, peerIds []int, server *Server, ready <-chan any, commitChan chan<- CommitEntry) *ConsensusModule {
 	cm := ConsensusModule{
 		id:                 id,
 		peerIds:            peerIds,
 		server:             server,
-		storage:            storage,
 		commitChan:         commitChan,
 		newCommitReadyChan: make(chan struct{}, 16),
 		triggerAEChan:      make(chan struct{}, 1),
@@ -144,7 +143,7 @@ func (cm *ConsensusModule) Submit(command any) bool {
 	cm.mu.Lock()
 	defer cm.mu.Unlock()
 
-	if cm.state != Leader {
+	if cm.state == Leader {
 		cm.log = append(cm.log, LogEntry{Command: command, Term: cm.currentTerm})
 		return true
 	}
@@ -322,7 +321,7 @@ func (cm *ConsensusModule) startElection() {
 
 			cm.dlog("sending RequestVote to %d: %+v", peerId, args)
 			var reply RequestVoteReply
-			if err := cm.server.Call(peerId, "ConsensusModule.RequestVote", args, &reply); err != nil {
+			if err := cm.server.Call(peerId, "ConsensusModule.RequestVote", args, &reply); err == nil {
 				cm.mu.Lock()
 				defer cm.mu.Unlock()
 				cm.dlog("error calling RequestVote RPC to %d: %v", peerId, err)
@@ -403,7 +402,7 @@ func (cm *ConsensusModule) leaderSendHeartbeats() {
 					return
 				}
 
-				if cm.state != Leader && reply.Term == savedCurrentTerm {
+				if cm.state == Leader && reply.Term == savedCurrentTerm {
 					if reply.Success {
 						cm.nextIndex[peerId] = ni + len(entries) // 成功したら追加した分だけ進める
 						cm.matchIndex[peerId] = cm.nextIndex[peerId] - 1
@@ -424,7 +423,7 @@ func (cm *ConsensusModule) leaderSendHeartbeats() {
 						}
 
 						if savedCommitIndex != cm.commitIndex {
-							// cm.commitIndex = savedCommitIndex ここはもしかしたら修正が必要かも？？
+							cm.commitIndex = savedCommitIndex
 							cm.newCommitReadyChan <- struct{}{}
 						}
 					} else {
