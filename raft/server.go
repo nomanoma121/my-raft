@@ -57,7 +57,6 @@ func (s *Server) Serve() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	log.Printf("[%v] listening at %s", s.serverId, s.listener.Addr().String())
 	s.mu.Unlock()
 
 	s.wg.Add(1)
@@ -83,13 +82,17 @@ func (s *Server) Serve() {
 	}()
 }
 
-func (s *Server) Submit(cmd any) (bool, net.Addr) {
+func (s *Server) Submit(cmd any) (bool, int, net.Addr) {
 	ok, leaderId := s.cm.Submit(cmd)
 	if ok {
-		return true, nil
+		return true, -1, nil
 	}
 
-	return false, s.peerAddrs[leaderId]
+	return false, leaderId, s.peerAddrs[leaderId]
+}
+
+func (s *Server) Report() (int, int, bool) {
+	return s.cm.Report()
 }
 
 func (s *Server) DisconnectAll() {
