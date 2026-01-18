@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/gdamore/tcell/v2"
 	"github.com/rivo/tview"
 )
 
@@ -45,7 +46,7 @@ func main() {
 		SetDynamicColors(true)
 	clusterState.SetBorder(true).SetTitle("Cluster State")
 
-	// ---- Event Log (bottom) ----
+	// ---- Event Log (right-middle) ----
 	eventLog := tview.NewTextView().
 		SetDynamicColors(true).
 		SetScrollable(true).
@@ -53,6 +54,74 @@ func main() {
 			app.Draw()
 		})
 	eventLog.SetBorder(true).SetTitle("Event Log")
+
+	// ---- Input area (left-bottom) ----
+	inputField := tview.NewInputField().
+		SetLabel("> ").
+		SetFieldWidth(0)
+	inputField.SetBorder(true).SetTitle("Input (press Enter to submit)")
+	
+	currentAction := ""
+	var downNodeID int
+	
+	inputField.SetDoneFunc(func(key tcell.Key) {
+		if key == tcell.KeyEnter {
+			text := inputField.GetText()
+			inputField.SetText("")
+			
+			if currentAction == "" {
+				return
+			}
+			
+			switch currentAction {
+			case "submit":
+				if text != "" {
+					go manager.Submit(text)
+				}
+				currentAction = ""
+				inputField.SetLabel("> ")
+				inputField.SetTitle("Input (press Enter to submit)")
+				app.SetFocus(actions)
+			case "remove":
+				var nodeID int
+				if _, err := fmt.Sscanf(text, "%d", &nodeID); err == nil {
+					go manager.RemoveNode(nodeID)
+				}
+				currentAction = ""
+				inputField.SetLabel("> ")
+				inputField.SetTitle("Input (press Enter to submit)")
+				app.SetFocus(actions)
+			case "down-id":
+				// First input: Node ID
+				if _, err := fmt.Sscanf(text, "%d", &downNodeID); err == nil {
+					currentAction = "down-duration"
+					inputField.SetLabel("Duration (ms): ")
+					inputField.SetTitle("Down Node - Duration (press Enter)")
+				} else {
+					currentAction = ""
+					inputField.SetLabel("> ")
+					inputField.SetTitle("Input (press Enter to submit)")
+					app.SetFocus(actions)
+				}
+			case "down-duration":
+				// Second input: Duration
+				var duration int
+				if _, err := fmt.Sscanf(text, "%d", &duration); err == nil {
+					go manager.DownNode(downNodeID, duration)
+				}
+				currentAction = ""
+				inputField.SetLabel("> ")
+				inputField.SetTitle("Input (press Enter to submit)")
+				app.SetFocus(actions)
+			}
+		}
+	})
+
+	// ---- Left layout (Actions + Input) ----
+	left := tview.NewFlex().
+		SetDirection(tview.FlexRow).
+		AddItem(actions, 0, 1, true).
+		AddItem(inputField, 3, 0, false)
 
 	// ---- Right layout ----
 	right := tview.NewFlex().
@@ -62,77 +131,30 @@ func main() {
 
 	// ---- Root ----
 	root := tview.NewFlex().
-		AddItem(actions, 0, 1, true).
+		AddItem(left, 0, 1, true).
 		AddItem(right, 0, 2, false)
 
 	// ---- Actions handlers ----
 	actions.AddItem("Submit command", "", '1', func() {
-		// Create input form
-		form := tview.NewForm()
-		form.AddInputField("Command:", "", 50, nil, nil)
-		form.AddButton("Submit", func() {
-			input := form.GetFormItem(0).(*tview.InputField)
-			command := input.GetText()
-			if command != "" {
-				go manager.Submit(command)
-			}
-			app.SetRoot(root, true).SetFocus(actions)
-		})
-		form.AddButton("Cancel", func() {
-			app.SetRoot(root, true).SetFocus(actions)
-		})
-		form.SetBorder(true).SetTitle("Submit Command")
-		app.SetRoot(form, true)
+		currentAction = "submit"
+		inputField.SetLabel("Command: ")
+		inputField.SetTitle("Submit Command (press Enter)")
+		app.SetFocus(inputField)
 	})
 	actions.AddItem("Add node", "", '2', func() {
 		go manager.AddNode()
 	})
 	actions.AddItem("Remove node", "", '3', func() {
-		// Create input form
-		form := tview.NewForm()
-		form.AddInputField("Node ID:", "", 20, nil, nil)
-		form.AddButton("Submit", func() {
-			input := form.GetFormItem(0).(*tview.InputField)
-			text := input.GetText()
-			if text != "" {
-				var nodeID int
-				if _, err := fmt.Sscanf(text, "%d", &nodeID); err == nil {
-					go manager.RemoveNode(nodeID)
-				}
-			}
-			app.SetRoot(root, true).SetFocus(actions)
-		})
-		form.AddButton("Cancel", func() {
-			app.SetRoot(root, true).SetFocus(actions)
-		})
-		form.SetBorder(true).SetTitle("Remove Node")
-		app.SetRoot(form, true)
+		currentAction = "remove"
+		inputField.SetLabel("Node ID: ")
+		inputField.SetTitle("Remove Node (press Enter)")
+		app.SetFocus(inputField)
 	})
 	actions.AddItem("Down node", "", '4', func() {
-		// Create input form
-		form := tview.NewForm()
-		form.AddInputField("Node ID:", "", 20, nil, nil)
-		form.AddInputField("Duration (ms):", "", 20, nil, nil)
-		form.AddButton("Submit", func() {
-			nodeIDInput := form.GetFormItem(0).(*tview.InputField)
-			durationInput := form.GetFormItem(1).(*tview.InputField)
-			nodeIDStr := nodeIDInput.GetText()
-			durationStr := durationInput.GetText()
-			if nodeIDStr != "" && durationStr != "" {
-				var nodeID, duration int
-				if _, err := fmt.Sscanf(nodeIDStr, "%d", &nodeID); err == nil {
-					if _, err := fmt.Sscanf(durationStr, "%d", &duration); err == nil {
-						go manager.DownNode(nodeID, duration)
-					}
-				}
-			}
-			app.SetRoot(root, true).SetFocus(actions)
-		})
-		form.AddButton("Cancel", func() {
-			app.SetRoot(root, true).SetFocus(actions)
-		})
-		form.SetBorder(true).SetTitle("Down Node")
-		app.SetRoot(form, true)
+		currentAction = "down-id"
+		inputField.SetLabel("Node ID: ")
+		inputField.SetTitle("Down Node - Node ID (press Enter)")
+		app.SetFocus(inputField)
 	})
 	actions.AddItem("Restart cluster", "", '5', func() {
 		go manager.Restart()
