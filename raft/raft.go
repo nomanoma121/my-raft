@@ -59,6 +59,7 @@ type ConsensusModule struct {
 	server     *Server
 	storage    Storage
 	commitChan chan<- CommitEntry
+	logChan    chan<- string
 
 	newCommitReadyChan   chan struct{}
 	newCommitReadyChanWg sync.WaitGroup
@@ -112,12 +113,13 @@ type AppendEntriesReply struct {
 	Success bool
 }
 
-func NewConsensusModule(id int, peerIds []int, server *Server, ready <-chan any, commitChan chan<- CommitEntry) *ConsensusModule {
+func NewConsensusModule(id int, peerIds []int, server *Server, ready <-chan any, commitChan chan<- CommitEntry, logChan chan<- string) *ConsensusModule {
 	cm := ConsensusModule{
 		id:                 id,
 		peerIds:            peerIds,
 		server:             server,
 		commitChan:         commitChan,
+		logChan:            logChan,
 		newCommitReadyChan: make(chan struct{}, 16),
 		triggerAEChan:      make(chan struct{}, 1),
 		state:              Follower,
@@ -156,6 +158,7 @@ func (cm *ConsensusModule) Submit(command any) (bool, int) {
 
 	if cm.state == Leader {
 		cm.log = append(cm.log, LogEntry{Command: command, Term: cm.currentTerm})
+		cm.slog(Info, "Received command: %v (index=%d)", command, len(cm.log)-1)
 		return true, -1
 	}
 	return false, cm.leaderId
@@ -190,8 +193,10 @@ func (cm *ConsensusModule) RequestVote(args RequestVoteArgs, reply *RequestVoteR
 		reply.VoteGranted = true
 		cm.votedFor = args.CandidateId
 		cm.electionResetEvent = time.Now()
+		cm.slog(Info, "Voted for %d in term %d", args.CandidateId, cm.currentTerm)
 	} else {
 		reply.VoteGranted = false
+		cm.slog(Info, "Denied vote for %d in term %d", args.CandidateId, cm.currentTerm)
 	}
 	reply.Term = cm.currentTerm
 	cm.slog(Debug, "... RequestVote reply: %+v", reply)
@@ -216,6 +221,9 @@ func (cm *ConsensusModule) AppendEntries(args AppendEntriesArgs, reply *AppendEn
 	if args.Term == cm.currentTerm {
 		if cm.state != Follower {
 			cm.becomeFollower(args.Term)
+		}
+		if cm.leaderId != args.LeaderId {
+			cm.slog(Info, "Recognized leader %d in term %d", args.LeaderId, cm.currentTerm)
 		}
 		cm.leaderId = args.LeaderId
 		cm.electionResetEvent = time.Now()
@@ -248,7 +256,7 @@ func (cm *ConsensusModule) AppendEntries(args AppendEntriesArgs, reply *AppendEn
 			if args.LeaderCommit > cm.commitIndex {
 				// Leaderに合わせるが、自分が持っているログまで
 				cm.commitIndex = min(args.LeaderCommit, len(cm.log)-1)
-				cm.slog(Info, "... setting commitIndex=%d", cm.commitIndex)
+				cm.slog(Info, "Setting commitIndex=%d", cm.commitIndex)
 				cm.newCommitReadyChan <- struct{}{}
 			}
 		}
@@ -267,13 +275,23 @@ const (
 )
 
 func (cm *ConsensusModule) slog(level LogLevel, format string, args ...any) {
-	if logMode == "silent" {
-		return
-	}
 	if !isDebug && level == Debug {
 		return
 	}
-	format = fmt.Sprintf("[%d] ", cm.id) + format
+	if logMode == "silent" {
+		// Send to log channel if available
+		format = fmt.Sprintf("[Node %d] ", cm.id) + format
+		msg := fmt.Sprintf(format, args...)
+		if cm.logChan != nil {
+			select {
+			case cm.logChan <- msg:
+			default:
+				// Drop if channel is full
+			}
+		}
+		return
+	}
+
 	log.Printf(format, args...)
 }
 
@@ -304,6 +322,7 @@ func (cm *ConsensusModule) runElectionTimer() {
 		}
 
 		if elapsed := time.Since(cm.electionResetEvent); elapsed >= timeoutDuration {
+			cm.slog(Info, "Election timeout, starting election")
 			cm.startElection()
 			cm.mu.Unlock()
 			return
@@ -326,7 +345,7 @@ func (cm *ConsensusModule) startElection() {
 	savedCurrentTerm := cm.currentTerm // for文の途中で値が変わらないようにスナップショットとして保存
 	cm.electionResetEvent = time.Now()
 	cm.votedFor = cm.id
-	cm.slog(Info, "becomes Candidate for term %d", cm.currentTerm)
+	cm.slog(Info, "Becomes Candidate for term %d", cm.currentTerm)
 
 	votesReceived := 1
 
@@ -363,7 +382,7 @@ func (cm *ConsensusModule) startElection() {
 					if reply.VoteGranted {
 						votesReceived += 1
 						if cm.state == Candidate && votesReceived > len(cm.peerIds)/2 {
-							cm.slog(Info, "wins election for term %d with %d votes", savedCurrentTerm, votesReceived)
+							cm.slog(Info, "Wins election for term %d with %d votes", savedCurrentTerm, votesReceived)
 							cm.startLeader()
 							return
 						}
@@ -464,7 +483,7 @@ func (cm *ConsensusModule) becomeFollower(term int) {
 	cm.currentTerm = term
 	cm.votedFor = -1
 	cm.leaderId = -1
-	cm.slog(Info, "becomes Follower for term %d", cm.currentTerm)
+	cm.slog(Info, "Becomes Follower for term %d", cm.currentTerm)
 	cm.electionResetEvent = time.Now()
 
 	go cm.runElectionTimer()
@@ -473,7 +492,7 @@ func (cm *ConsensusModule) becomeFollower(term int) {
 func (cm *ConsensusModule) startLeader() {
 	cm.state = Leader
 	cm.leaderId = cm.id
-	cm.slog(Info, "becomes Leader for term %d", cm.currentTerm)
+	cm.slog(Info, "Becomes Leader for term %d", cm.currentTerm)
 
 	// 初期化処理
 	for _, peerId := range cm.peerIds {

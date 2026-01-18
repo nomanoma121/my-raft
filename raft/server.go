@@ -23,7 +23,8 @@ type Server struct {
 	rpcServer *rpc.Server
 	listener  net.Listener
 
-	commitChan  chan<- CommitEntry
+	commitChan chan<- CommitEntry
+	logChan    chan<- string
 	peerClients map[int]*rpc.Client
 	peerAddrs   map[int]net.Addr
 
@@ -32,13 +33,14 @@ type Server struct {
 	wg    sync.WaitGroup
 }
 
-func NewServer(serverId int, peerIds []int, ready <-chan any, commitChan chan<- CommitEntry) *Server {
+func NewServer(serverId int, peerIds []int, ready <-chan any, commitChan chan<- CommitEntry, logChan chan<- string) *Server {
 	s := new(Server)
 	s.serverId = serverId
 	s.peerIds = peerIds
 	s.ready = ready
 	s.quit = make(chan any)
 	s.commitChan = commitChan
+	s.logChan = logChan
 	s.peerClients = make(map[int]*rpc.Client)
 	s.peerAddrs = make(map[int]net.Addr)
 	return s
@@ -46,7 +48,7 @@ func NewServer(serverId int, peerIds []int, ready <-chan any, commitChan chan<- 
 
 func (s *Server) Serve() {
 	s.mu.Lock()
-	s.cm = NewConsensusModule(s.serverId, s.peerIds, s, s.ready, s.commitChan)
+	s.cm = NewConsensusModule(s.serverId, s.peerIds, s, s.ready, s.commitChan, s.logChan)
 
 	s.rpcServer = rpc.NewServer()
 	s.rpcProxy = &RPCProxy{cm: s.cm}

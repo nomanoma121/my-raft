@@ -23,6 +23,7 @@ type Manager struct {
 	mu          sync.RWMutex
 	servers     []*raft.Server
 	commitChans []chan raft.CommitEntry
+	logChans    []chan string
 	ready       chan any
 	numNodes    int
 	eventChan   chan Event
@@ -56,6 +57,7 @@ func (m *Manager) Start() error {
 
 	m.servers = make([]*raft.Server, m.numNodes)
 	m.commitChans = make([]chan raft.CommitEntry, m.numNodes)
+	m.logChans = make([]chan string, m.numNodes)
 	m.ready = make(chan any)
 	m.downUntil = make(map[int]time.Time)
 	numNodes := m.numNodes
@@ -70,7 +72,8 @@ func (m *Manager) Start() error {
 		}
 
 		m.commitChans[i] = make(chan raft.CommitEntry)
-		m.servers[i] = raft.NewServer(i, peers, m.ready, m.commitChans[i])
+		m.logChans[i] = make(chan string, 50)
+		m.servers[i] = raft.NewServer(i, peers, m.ready, m.commitChans[i], m.logChans[i])
 		m.servers[i].Serve()
 	}
 
@@ -86,6 +89,7 @@ func (m *Manager) Start() error {
 
 	for i := 0; i < numNodes; i++ {
 		go m.commitListener(i)
+		go m.raftLogListener(i)
 	}
 
 	m.logEvent("Starting cluster with %d nodes", numNodes)
@@ -104,8 +108,10 @@ func (m *Manager) Shutdown() {
 
 	servers := m.servers
 	commitChans := m.commitChans
+	logChans := m.logChans
 	m.servers = nil
 	m.commitChans = nil
+	m.logChans = nil
 	m.mu.Unlock()
 
 	// First, disconnect all peer connections to break the deadlock
@@ -125,6 +131,12 @@ func (m *Manager) Shutdown() {
 	for i := 0; i < len(commitChans); i++ {
 		if commitChans[i] != nil {
 			close(commitChans[i])
+		}
+	}
+
+	for i := 0; i < len(logChans); i++ {
+		if logChans[i] != nil {
+			close(logChans[i])
 		}
 	}
 
@@ -340,6 +352,12 @@ func (m *Manager) logEvent(format string, args ...any) {
 func (m *Manager) commitListener(nodeID int) {
 	for commit := range m.commitChans[nodeID] {
 		m.logEvent("Node %d committed: %v (index=%d, term=%d)", nodeID, commit.Command, commit.Index, commit.Term)
+	}
+}
+
+func (m *Manager) raftLogListener(nodeID int) {
+	for msg := range m.logChans[nodeID] {
+		m.logEvent("%s", msg)
 	}
 }
 
