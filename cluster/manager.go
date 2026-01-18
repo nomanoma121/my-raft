@@ -20,46 +20,50 @@ type Event struct {
 }
 
 type Manager struct {
-	mu            sync.RWMutex
-	servers       []*raft.Server
-	commitChans   []chan raft.CommitEntry
-	ready         chan any
-	numNodes      int
-	eventChan     chan Event
-	events        []Event
-	maxEvents     int
-	downUntil     map[int]time.Time
-	nodeStates    map[int]NodeState
+	mu          sync.RWMutex
+	servers     []*raft.Server
+	commitChans []chan raft.CommitEntry
+	ready       chan any
+	numNodes    int
+	eventChan   chan Event
+	events      []Event
+	maxEvents   int
+	downUntil   map[int]time.Time
+	logQueue    chan Event
+	logQuit     chan struct{}
 }
 
 func NewManager(initialNodes int) *Manager {
-	return &Manager{
-		numNodes:   initialNodes,
-		eventChan:  make(chan Event, 100),
-		events:     make([]Event, 0, 100),
-		maxEvents:  100,
-		downUntil:  make(map[int]time.Time),
-		nodeStates: make(map[int]NodeState),
+	m := &Manager{
+		numNodes:  initialNodes,
+		eventChan: make(chan Event, 100),
+		events:    make([]Event, 0, 100),
+		maxEvents: 100,
+		downUntil: make(map[int]time.Time),
+		logQueue:  make(chan Event, 100),
+		logQuit:   make(chan struct{}),
 	}
+	go m.logProcessor()
+	return m
 }
 
 func (m *Manager) Start() error {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-
 	if m.servers != nil {
+		m.mu.Unlock()
 		return fmt.Errorf("cluster already running")
 	}
 
 	m.servers = make([]*raft.Server, m.numNodes)
 	m.commitChans = make([]chan raft.CommitEntry, m.numNodes)
 	m.ready = make(chan any)
+	m.downUntil = make(map[int]time.Time)
+	numNodes := m.numNodes
+	m.mu.Unlock()
 
-	m.logEvent("Starting cluster with %d nodes", m.numNodes)
-
-	for i := 0; i < m.numNodes; i++ {
+	for i := 0; i < numNodes; i++ {
 		peers := []int{}
-		for j := 0; j < m.numNodes; j++ {
+		for j := 0; j < numNodes; j++ {
 			if j != i {
 				peers = append(peers, j)
 			}
@@ -68,16 +72,10 @@ func (m *Manager) Start() error {
 		m.commitChans[i] = make(chan raft.CommitEntry)
 		m.servers[i] = raft.NewServer(i, peers, m.ready, m.commitChans[i])
 		m.servers[i].Serve()
-
-		m.nodeStates[i] = NodeState{
-			ID:    i,
-			State: "FOLLOWER",
-			Term:  0,
-		}
 	}
 
-	for i := 0; i < m.numNodes; i++ {
-		for j := 0; j < m.numNodes; j++ {
+	for i := 0; i < numNodes; i++ {
+		for j := 0; j < numNodes; j++ {
 			if i != j {
 				m.servers[i].ConnectToPeer(j, m.servers[j].GetListenAddr())
 			}
@@ -85,47 +83,80 @@ func (m *Manager) Start() error {
 	}
 
 	close(m.ready)
-	m.logEvent("All nodes connected and ready")
 
-	for i := 0; i < m.numNodes; i++ {
+	for i := 0; i < numNodes; i++ {
 		go m.commitListener(i)
 	}
+
+	m.logEvent("Starting cluster with %d nodes", numNodes)
+	m.logEvent("All nodes connected and ready")
 
 	return nil
 }
 
 func (m *Manager) Shutdown() {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 
 	if m.servers == nil {
+		m.mu.Unlock()
 		return
 	}
 
-	m.logEvent("Shutting down cluster")
+	servers := m.servers
+	commitChans := m.commitChans
+	m.servers = nil
+	m.commitChans = nil
+	m.mu.Unlock()
 
-	for i := 0; i < m.numNodes; i++ {
-		if m.servers[i] != nil {
-			m.servers[i].Shutdown()
-			close(m.commitChans[i])
+	// First, disconnect all peer connections to break the deadlock
+	for i := 0; i < len(servers); i++ {
+		if servers[i] != nil {
+			servers[i].DisconnectAll()
 		}
 	}
 
-	m.servers = nil
-	m.commitChans = nil
+	// Now shutdown servers (ServeConn will return after connections are closed)
+	for i := 0; i < len(servers); i++ {
+		if servers[i] != nil {
+			servers[i].Shutdown()
+		}
+	}
+
+	for i := 0; i < len(commitChans); i++ {
+		if commitChans[i] != nil {
+			close(commitChans[i])
+		}
+	}
+
+	m.logEvent("Cluster shutdown")
+}
+
+func (m *Manager) Close() {
+	close(m.logQuit)
 }
 
 func (m *Manager) Restart() error {
+	m.logEvent("Restarting cluster...")
 	m.Shutdown()
-	time.Sleep(100 * time.Millisecond)
-	return m.Start()
+	time.Sleep(1000 * time.Millisecond)
+
+	err := m.Start()
+	if err != nil {
+		m.logEvent("Restart failed: %v", err)
+		return err
+	}
+
+	m.logEvent("Cluster restarted successfully")
+	return nil
 }
 
 func (m *Manager) AddNode() error {
 	m.mu.Lock()
 	m.numNodes++
+	newNum := m.numNodes
 	m.mu.Unlock()
 
+	m.logEvent("Adding node (total will be %d)", newNum)
 	return m.Restart()
 }
 
@@ -135,42 +166,53 @@ func (m *Manager) RemoveNode(nodeID int) error {
 		m.mu.Unlock()
 		return fmt.Errorf("invalid node ID: %d", nodeID)
 	}
-	m.numNodes--
+
+	newNum := m.numNodes - 1
+	m.numNodes = newNum
 	m.mu.Unlock()
 
+	m.logEvent("Removing node %d (total will be %d)", nodeID, newNum)
 	return m.Restart()
 }
 
 func (m *Manager) DownNode(nodeID int, durationMs int) error {
-	m.mu.RLock()
-	if nodeID < 0 || nodeID >= m.numNodes || m.servers[nodeID] == nil {
-		m.mu.RUnlock()
+	m.mu.Lock()
+	if m.servers == nil || nodeID < 0 || nodeID >= len(m.servers) || m.servers[nodeID] == nil {
+		m.mu.Unlock()
 		return fmt.Errorf("invalid node ID: %d", nodeID)
 	}
-	m.mu.RUnlock()
-
-	m.mu.Lock()
 	m.downUntil[nodeID] = time.Now().Add(time.Duration(durationMs) * time.Millisecond)
+	server := m.servers[nodeID]
 	m.mu.Unlock()
 
-	m.servers[nodeID].DisconnectAll()
-	m.logEvent("Node %d down for %dms", nodeID, durationMs)
+	server.DisconnectAll()
+	m.logEvent("Node %d disconnected for %dms", nodeID, durationMs)
 
 	go func() {
 		time.Sleep(time.Duration(durationMs) * time.Millisecond)
+
 		m.mu.Lock()
 		delete(m.downUntil, nodeID)
+		if m.servers == nil || nodeID >= len(m.servers) || m.servers[nodeID] == nil {
+			m.mu.Unlock()
+			return
+		}
+		numNodes := len(m.servers)
 		m.mu.Unlock()
 
-		// 再接続
-		m.mu.RLock()
-		defer m.mu.RUnlock()
-		for j := 0; j < m.numNodes; j++ {
-			if j != nodeID && m.servers[nodeID] != nil && m.servers[j] != nil {
-				m.servers[nodeID].ConnectToPeer(j, m.servers[j].GetListenAddr())
+		for j := 0; j < numNodes; j++ {
+			if j != nodeID {
+				m.mu.RLock()
+				if m.servers != nil && j < len(m.servers) && m.servers[j] != nil {
+					addr := m.servers[j].GetListenAddr()
+					m.mu.RUnlock()
+					m.servers[nodeID].ConnectToPeer(j, addr)
+				} else {
+					m.mu.RUnlock()
+				}
 			}
 		}
-		m.logEvent("Node %d recovered", nodeID)
+		m.logEvent("Node %d reconnected", nodeID)
 	}()
 
 	return nil
@@ -202,16 +244,29 @@ func (m *Manager) Submit(command string) error {
 
 func (m *Manager) GetNodeStates() []NodeState {
 	m.mu.RLock()
-	defer m.mu.RUnlock()
 
-	states := make([]NodeState, 0, m.numNodes)
-	for i := 0; i < m.numNodes; i++ {
-		if m.servers[i] == nil {
+	if m.servers == nil {
+		m.mu.RUnlock()
+		return []NodeState{}
+	}
+
+	numNodes := m.numNodes
+	serversCopy := make([]*raft.Server, numNodes)
+	copy(serversCopy, m.servers)
+	downUntilCopy := make(map[int]time.Time)
+	for k, v := range m.downUntil {
+		downUntilCopy[k] = v
+	}
+	m.mu.RUnlock()
+
+	states := make([]NodeState, 0, numNodes)
+	for i := 0; i < numNodes; i++ {
+		if serversCopy[i] == nil {
 			continue
 		}
 
-		_, downUntil := m.downUntil[i]
-		if downUntil && time.Now().Before(m.downUntil[i]) {
+		until, isDown := downUntilCopy[i]
+		if isDown && time.Now().Before(until) {
 			states = append(states, NodeState{
 				ID:    i,
 				State: "DOWN",
@@ -219,7 +274,7 @@ func (m *Manager) GetNodeStates() []NodeState {
 			continue
 		}
 
-		id, term, isLeader := m.servers[i].Report()
+		id, term, isLeader := serversCopy[i].Report()
 		state := "FOLLOWER"
 		if isLeader {
 			state = "LEADER"
@@ -248,20 +303,37 @@ func (m *Manager) EventChannel() <-chan Event {
 	return m.eventChan
 }
 
+func (m *Manager) logProcessor() {
+	for {
+		select {
+		case event := <-m.logQueue:
+			m.mu.Lock()
+			m.events = append(m.events, event)
+			if len(m.events) > m.maxEvents {
+				m.events = m.events[1:]
+			}
+			m.mu.Unlock()
+
+			select {
+			case m.eventChan <- event:
+			default:
+			}
+		case <-m.logQuit:
+			return
+		}
+	}
+}
+
 func (m *Manager) logEvent(format string, args ...any) {
 	event := Event{
 		Timestamp: time.Now(),
 		Message:   fmt.Sprintf(format, args...),
 	}
 
-	m.events = append(m.events, event)
-	if len(m.events) > m.maxEvents {
-		m.events = m.events[1:]
-	}
-
 	select {
-	case m.eventChan <- event:
+	case m.logQueue <- event:
 	default:
+		// Drop event if queue is full
 	}
 }
 

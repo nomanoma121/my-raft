@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -14,39 +15,70 @@ import (
 	"github.com/rivo/tview"
 )
 
+type TUIState struct {
+	mu                sync.Mutex
+	lastStates        []cluster.NodeState
+	operationInProgress string // "" | "restarting" | "adding" | "removing"
+}
+
+func (ts *TUIState) SetOperation(op string) {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	ts.operationInProgress = op
+}
+
+func (ts *TUIState) ClearOperation() {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	ts.operationInProgress = ""
+}
+
+func (ts *TUIState) GetOperation() string {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	return ts.operationInProgress
+}
+
+func (ts *TUIState) UpdateStates(states []cluster.NodeState) {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	if len(states) > 0 {
+		ts.lastStates = states
+	}
+}
+
+func (ts *TUIState) GetStates() []cluster.NodeState {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	return ts.lastStates
+}
+
 func main() {
-	// Set silent mode for TUI
 	raft.SetLogMode("silent")
 
 	app := tview.NewApplication()
 	manager := cluster.NewManager(3)
+	tuiState := &TUIState{}
 
-	// Handle Ctrl+C for cleanup
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
 	go func() {
 		<-sigChan
-		manager.Shutdown()
 		app.Stop()
 	}()
 
-	// Start the cluster
 	if err := manager.Start(); err != nil {
 		panic(err)
 	}
-	defer manager.Shutdown()
 
-	// ---- Actions (left) ----
 	actions := tview.NewList().
 		ShowSecondaryText(false)
 	actions.SetBorder(true).SetTitle("Actions")
 
-	// ---- Cluster State (right-top) ----
 	clusterState := tview.NewTextView().
 		SetDynamicColors(true)
 	clusterState.SetBorder(true).SetTitle("Cluster State")
 
-	// ---- Event Log (right-middle) ----
 	eventLog := tview.NewTextView().
 		SetDynamicColors(true).
 		SetScrollable(true).
@@ -55,24 +87,23 @@ func main() {
 		})
 	eventLog.SetBorder(true).SetTitle("Event Log")
 
-	// ---- Input area (left-bottom) ----
 	inputField := tview.NewInputField().
 		SetLabel("> ").
 		SetFieldWidth(0)
 	inputField.SetBorder(true).SetTitle("Input (press Enter to submit)")
-	
+
 	currentAction := ""
 	var downNodeID int
-	
+
 	inputField.SetDoneFunc(func(key tcell.Key) {
 		if key == tcell.KeyEnter {
 			text := inputField.GetText()
 			inputField.SetText("")
-			
+
 			if currentAction == "" {
 				return
 			}
-			
+
 			switch currentAction {
 			case "submit":
 				if text != "" {
@@ -85,14 +116,17 @@ func main() {
 			case "remove":
 				var nodeID int
 				if _, err := fmt.Sscanf(text, "%d", &nodeID); err == nil {
-					go manager.RemoveNode(nodeID)
+					go func() {
+						tuiState.SetOperation("removing")
+						manager.RemoveNode(nodeID)
+						tuiState.ClearOperation()
+					}()
 				}
 				currentAction = ""
 				inputField.SetLabel("> ")
 				inputField.SetTitle("Input (press Enter to submit)")
 				app.SetFocus(actions)
 			case "down-id":
-				// First input: Node ID
 				if _, err := fmt.Sscanf(text, "%d", &downNodeID); err == nil {
 					currentAction = "down-duration"
 					inputField.SetLabel("Duration (ms): ")
@@ -104,7 +138,6 @@ func main() {
 					app.SetFocus(actions)
 				}
 			case "down-duration":
-				// Second input: Duration
 				var duration int
 				if _, err := fmt.Sscanf(text, "%d", &duration); err == nil {
 					go manager.DownNode(downNodeID, duration)
@@ -117,24 +150,20 @@ func main() {
 		}
 	})
 
-	// ---- Left layout (Actions + Input) ----
 	left := tview.NewFlex().
 		SetDirection(tview.FlexRow).
 		AddItem(actions, 0, 1, true).
 		AddItem(inputField, 3, 0, false)
 
-	// ---- Right layout ----
 	right := tview.NewFlex().
 		SetDirection(tview.FlexRow).
 		AddItem(clusterState, 0, 1, false).
 		AddItem(eventLog, 0, 2, false)
 
-	// ---- Root ----
 	root := tview.NewFlex().
 		AddItem(left, 0, 1, true).
 		AddItem(right, 0, 2, false)
 
-	// ---- Actions handlers ----
 	actions.AddItem("Submit command", "", '1', func() {
 		currentAction = "submit"
 		inputField.SetLabel("Command: ")
@@ -142,7 +171,11 @@ func main() {
 		app.SetFocus(inputField)
 	})
 	actions.AddItem("Add node", "", '2', func() {
-		go manager.AddNode()
+		go func() {
+			tuiState.SetOperation("adding")
+			manager.AddNode()
+			tuiState.ClearOperation()
+		}()
 	})
 	actions.AddItem("Remove node", "", '3', func() {
 		currentAction = "remove"
@@ -157,21 +190,25 @@ func main() {
 		app.SetFocus(inputField)
 	})
 	actions.AddItem("Restart cluster", "", '5', func() {
-		go manager.Restart()
+		go func() {
+			tuiState.SetOperation("restarting")
+			manager.Restart()
+			tuiState.ClearOperation()
+		}()
 	})
 	actions.AddItem("Quit", "", 'q', func() {
 		app.Stop()
 	})
 
-	// ---- Update loop ----
 	go func() {
 		ticker := time.NewTicker(200 * time.Millisecond)
 		defer ticker.Stop()
 
 		for range ticker.C {
-			updateClusterState(manager, clusterState)
-			updateEventLog(manager, eventLog)
-			app.Draw()
+			app.QueueUpdateDraw(func() {
+				updateClusterState(manager, clusterState, tuiState)
+				updateEventLog(manager, eventLog)
+			})
 		}
 	}()
 
@@ -180,10 +217,22 @@ func main() {
 		Run(); err != nil {
 		panic(err)
 	}
+
+	manager.Shutdown()
+	manager.Close()
 }
 
-func updateClusterState(manager *cluster.Manager, view *tview.TextView) {
+func updateClusterState(manager *cluster.Manager, view *tview.TextView, tuiState *TUIState) {
 	states := manager.GetNodeStates()
+
+	// Update cached states if we got valid data
+	tuiState.UpdateStates(states)
+
+	// Use cached states if current is empty
+	if len(states) == 0 {
+		states = tuiState.GetStates()
+	}
+
 	var sb strings.Builder
 
 	sb.WriteString("Nodes:\n")
@@ -202,6 +251,12 @@ func updateClusterState(manager *cluster.Manager, view *tview.TextView) {
 
 	sb.WriteString(fmt.Sprintf("\nTotal nodes: %d\n", manager.GetNumNodes()))
 
+	// Show operation status at the bottom
+	op := tuiState.GetOperation()
+	if op != "" {
+		sb.WriteString(fmt.Sprintf("\n[yellow]Operation: %s...[-]", op))
+	}
+
 	view.SetText(sb.String())
 }
 
@@ -209,7 +264,6 @@ func updateEventLog(manager *cluster.Manager, view *tview.TextView) {
 	events := manager.GetEvents()
 	var sb strings.Builder
 
-	// Show latest 20 events
 	start := 0
 	if len(events) > 20 {
 		start = len(events) - 20
@@ -224,5 +278,3 @@ func updateEventLog(manager *cluster.Manager, view *tview.TextView) {
 	view.SetText(sb.String())
 	view.ScrollToEnd()
 }
-
-
